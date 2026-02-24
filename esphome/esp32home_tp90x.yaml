@@ -1,0 +1,988 @@
+substitutions:
+  devicename: tp90xble
+
+esphome:
+  name: ${devicename}
+
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+wifi:
+  ssid: "YOUR_WIFI_SSID"
+  password: "YOUR_WIFI_PASSWORD"
+
+# Enable logging
+logger:
+  level: DEBUG
+
+api:
+  # encryption key removed for local compilation. Add 'encryption: key: "BASE64_KEY"' when deploying if needed.
+
+ota:
+  platform: esphome
+
+esp32_ble_tracker:
+  on_ble_advertise:
+    then:
+      - lambda: |-
+          if (x.get_name() != "TP904") return;
+          uint64_t addr = x.address_uint64();
+          if (id(tp90x_client).get_address() != addr) {
+            id(tp90x_client).set_address(addr);
+            id(tp90x_client).set_remote_addr_type(x.get_address_type());
+            ESP_LOGI("tp90x", "Discovered TP904 at %s (addr_type=%u)", x.address_str().c_str(),
+                     (unsigned) x.get_address_type());
+          }
+          auto st = id(tp90x_client).state();
+          if (st == esphome::esp32_ble_tracker::ClientState::IDLE) {
+            ESP_LOGI("tp90x", "Attempting BLE connect to TP904");
+            id(tp90x_client).connect();
+          }
+
+ble_client:
+  # Required by ESPHome schema, but replaced dynamically when TP904 is seen in advertisements.
+  - mac_address: "00:00:00:00:00:00"
+    id: tp90x_client
+    auto_connect: false
+    on_connect:
+      then:
+        - delay: 1s
+        - ble_client.ble_write:
+            id: tp90x_client
+            service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+            characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+            value: [0x01, 0x09, 0x99, 0xA8, 0x89, 0x3C, 0x66, 0x81, 0x75, 0x0D, 0xE3, 0x5C]
+        - delay: 300ms
+        - ble_client.ble_write:
+            id: tp90x_client
+            service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+            characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+            value: [0x41, 0x00, 0x41]  # get firmware
+        - delay: 200ms
+        - ble_client.ble_write:
+            id: tp90x_client
+            service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+            characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+            value: [0x26, 0x00, 0x26]  # get status (units, beeper, battery)
+        - delay: 200ms
+        - ble_client.ble_write:
+            id: tp90x_client
+            service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+            characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+            value: [0x24, 0x01, 0x01, 0x26]  # get alarm ch1
+        - if:
+            condition:
+              lambda: 'return id(tp90x_probe_count) >= 2;'
+            then:
+              - delay: 200ms
+              - ble_client.ble_write:
+                  id: tp90x_client
+                  service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                  characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                  value: [0x24, 0x01, 0x02, 0x27]  # get alarm ch2
+        - logger.log: "TP90x BLE client connected"
+    on_disconnect:
+      then:
+        - lambda: |-
+            id(tp90x_last_payload).clear();
+            id(tp90x_fw_payload).clear();
+            id(tp90x_alarm1_mode_raw) = -1;
+            id(tp90x_alarm1_v1_raw) = -1;
+            id(tp90x_alarm1_v2_raw) = -1;
+            id(tp90x_alarm2_mode_raw) = -1;
+            id(tp90x_alarm2_v1_raw) = -1;
+            id(tp90x_alarm2_v2_raw) = -1;
+            id(tp90x_units_raw) = -1;
+            id(tp90x_beeper_on) = false;
+
+            id(tp90x_probe1_temp).publish_state(NAN);
+            id(tp90x_probe2_temp).publish_state(NAN);
+            id(tp90x_battery).publish_state(NAN);
+            id(tp90x_alarm1_low).publish_state(NAN);
+            id(tp90x_alarm1_high).publish_state(NAN);
+            id(tp90x_alarm2_low).publish_state(NAN);
+            id(tp90x_alarm2_high).publish_state(NAN);
+
+            id(tp90x_probe1_is_alarming).publish_state(false);
+            id(tp90x_probe2_is_alarming).publish_state(false);
+
+            id(tp90x_display_units).publish_state("disconnected");
+            id(tp90x_fw).publish_state("unknown");
+            id(tp90x_alarm1_mode_state).publish_state("Unknown");
+            id(tp90x_alarm2_mode_state).publish_state("Unknown");
+            id(tp90x_alarm1_high_display).publish_state("--");
+            id(tp90x_alarm2_high_display).publish_state("--");
+            id(tp90x_alarm1_low_setpoint).publish_state(0);
+            id(tp90x_alarm1_high_setpoint).publish_state(0);
+            id(tp90x_alarm2_low_setpoint).publish_state(0);
+            id(tp90x_alarm2_high_setpoint).publish_state(0);
+            id(tp90x_sound_enabled).publish_state(false);
+            id(tp90x_alarm1_enabled).publish_state(false);
+            id(tp90x_alarm2_enabled).publish_state(false);
+        - logger.log: "TP90x BLE client disconnected"
+
+# Service/Characteristic UUIDs from PROTOCOL.md
+# Service: 1086fff0-3343-4817-8bb2-b32206336ce8
+# Write:   1086fff1-3343-4817-8bb2-b32206336ce8
+# Notify:  1086fff2-3343-4817-8bb2-b32206336ce8
+
+# Raw notify parser: we read the notify characteristic and parse frames.
+# ESPHome ble_client sensor reads the raw byte array; parsing happens in lambda.
+
+# Raw notify is consumed by the hidden BLE characteristic sensor below.
+
+# Expose parsed sensors using template sensors that read cached notify payload bytes.
+sensor:
+  - platform: ble_client
+    id: tp90x_notify_raw
+    type: characteristic
+    ble_client_id: tp90x_client
+    service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+    characteristic_uuid: "1086fff2-3343-4817-8bb2-b32206336ce8"
+    notify: true
+    update_interval: never
+    internal: true
+    lambda: |-
+      // TP90x notify frame: [CMD][LEN][DATA...][CHECKSUM]
+      if (x.size() < 3) return NAN;
+      const uint8_t cmd = x[0];
+      const uint8_t len = x[1];
+      const size_t frame_len = 2u + len + 1u;
+      if (x.size() < frame_len) return NAN;
+      uint8_t sum = 0;
+      for (size_t i = 0; i < 2u + len; i++) sum += x[i];
+      if (sum != x[2u + len]) {
+        ESP_LOGW("tp90x", "notify checksum mismatch cmd=0x%02X", cmd);
+        return NAN;
+      }
+      // 0x30 = periodic broadcast. Cache only DATA bytes for template sensors.
+      if (cmd == 0x30) {
+        id(tp90x_last_payload).assign(x.begin() + 2, x.begin() + 2 + len);
+        ESP_LOGD("tp90x", "broadcast data len=%u", (unsigned) id(tp90x_last_payload).size());
+        auto &v = id(tp90x_last_payload);
+        auto decode_bcd = [](uint8_t b0, uint8_t b1) -> float {
+          if (b0 == 0xFF && b1 == 0xFF) return NAN;
+          bool neg = (b0 & 0x80) != 0;
+          b0 &= 0x7F;
+          int hundreds = ((b0 >> 4) & 0x0F) * 100;
+          int tens = (b0 & 0x0F) * 10;
+          int ones = ((b1 >> 4) & 0x0F);
+          int tenths = (b1 & 0x0F);
+          float value = hundreds + tens + ones + tenths / 10.0f;
+          return neg ? -value : value;
+        };
+        if (v.size() >= 3) {
+          id(tp90x_units_raw) = v[1];
+          id(tp90x_battery).publish_state(v[0]);
+          id(tp90x_probe1_is_alarming).publish_state((v[2] & 0x01) != 0);
+          id(tp90x_probe2_is_alarming).publish_state((v[2] & 0x02) != 0);
+          if (v[1] == 0x0C) {
+            id(tp90x_display_units).publish_state("C");
+            id(tp90x_display_units_control).publish_state("C");
+          } else if (v[1] == 0x0F) {
+            id(tp90x_display_units).publish_state("F");
+            id(tp90x_display_units_control).publish_state("F");
+          } else {
+            id(tp90x_display_units).publish_state("unknown");
+          }
+        }
+        if (v.size() >= 5) {
+          id(tp90x_probe1_temp).publish_state(decode_bcd(v[3], v[4]));
+        }
+        if (v.size() >= 7 && id(tp90x_probe_count) >= 2) {
+          id(tp90x_probe2_temp).publish_state(decode_bcd(v[5], v[6]));
+        }
+      }
+      // 0x24 = alarm config response, DATA: [channel][mode][val1_hi][val1_lo][val2_hi][val2_lo]
+      if (cmd == 0x24 && len == 0x06) {
+        int ch = x[2];
+        int mode = x[3];
+        int v1 = ((int) x[4] << 8) | (int) x[5];
+        int v2 = ((int) x[6] << 8) | (int) x[7];
+        auto decode = [](int raw) -> float {
+          uint8_t b0 = (raw >> 8) & 0xFF;
+          uint8_t b1 = raw & 0xFF;
+          if (b0 == 0xFF && b1 == 0xFF) return NAN;
+          bool neg = (b0 & 0x80) != 0;
+          b0 &= 0x7F;
+          int hundreds = ((b0 >> 4) & 0x0F) * 100;
+          int tens = (b0 & 0x0F) * 10;
+          int ones = ((b1 >> 4) & 0x0F);
+          int tenths = (b1 & 0x0F);
+          float value = hundreds + tens + ones + tenths / 10.0f;
+          return neg ? -value : value;
+        };
+        if (ch == 1) {
+          id(tp90x_alarm1_mode_raw) = mode;
+          id(tp90x_alarm1_v1_raw) = v1;
+          id(tp90x_alarm1_v2_raw) = v2;
+          if (mode == 0x00) {
+            id(tp90x_alarm1_mode_state).publish_state("Off");
+            id(tp90x_alarm1_low).publish_state(NAN);
+            id(tp90x_alarm1_high).publish_state(NAN);
+            id(tp90x_alarm1_high_display).publish_state("--");
+            id(tp90x_alarm1_low_setpoint).publish_state(0);
+            id(tp90x_alarm1_high_setpoint).publish_state(0);
+          } else if (mode == 0x0A) {
+            float low = decode(v1);
+            id(tp90x_alarm1_mode_state).publish_state("Target");
+            id(tp90x_alarm1_low).publish_state(low);
+            id(tp90x_alarm1_high).publish_state(NAN);
+            id(tp90x_alarm1_high_display).publish_state("--");
+            id(tp90x_alarm1_low_setpoint).publish_state(low);
+            id(tp90x_alarm1_high_setpoint).publish_state(0);
+          } else if (mode == 0x82) {
+            float low = decode(v2);
+            float hi = decode(v1);
+            id(tp90x_alarm1_mode_state).publish_state("Range");
+            id(tp90x_alarm1_low).publish_state(low);
+            id(tp90x_alarm1_high).publish_state(hi);
+            char out[16];
+            snprintf(out, sizeof(out), "%.1f", hi);
+            id(tp90x_alarm1_high_display).publish_state(std::string(out));
+            id(tp90x_alarm1_low_setpoint).publish_state(low);
+            id(tp90x_alarm1_high_setpoint).publish_state(hi);
+          } else {
+            id(tp90x_alarm1_mode_state).publish_state("Unknown");
+            id(tp90x_alarm1_high_display).publish_state("--");
+          }
+        } else if (ch == 2) {
+          id(tp90x_alarm2_mode_raw) = mode;
+          id(tp90x_alarm2_v1_raw) = v1;
+          id(tp90x_alarm2_v2_raw) = v2;
+          if (mode == 0x00) {
+            id(tp90x_alarm2_mode_state).publish_state("Off");
+            id(tp90x_alarm2_low).publish_state(NAN);
+            id(tp90x_alarm2_high).publish_state(NAN);
+            id(tp90x_alarm2_high_display).publish_state("--");
+            id(tp90x_alarm2_low_setpoint).publish_state(0);
+            id(tp90x_alarm2_high_setpoint).publish_state(0);
+          } else if (mode == 0x0A) {
+            float low = decode(v1);
+            id(tp90x_alarm2_mode_state).publish_state("Target");
+            id(tp90x_alarm2_low).publish_state(low);
+            id(tp90x_alarm2_high).publish_state(NAN);
+            id(tp90x_alarm2_high_display).publish_state("--");
+            id(tp90x_alarm2_low_setpoint).publish_state(low);
+            id(tp90x_alarm2_high_setpoint).publish_state(0);
+          } else if (mode == 0x82) {
+            float low = decode(v2);
+            float hi = decode(v1);
+            id(tp90x_alarm2_mode_state).publish_state("Range");
+            id(tp90x_alarm2_low).publish_state(low);
+            id(tp90x_alarm2_high).publish_state(hi);
+            char out[16];
+            snprintf(out, sizeof(out), "%.1f", hi);
+            id(tp90x_alarm2_high_display).publish_state(std::string(out));
+            id(tp90x_alarm2_low_setpoint).publish_state(low);
+            id(tp90x_alarm2_high_setpoint).publish_state(hi);
+          } else {
+            id(tp90x_alarm2_mode_state).publish_state("Unknown");
+            id(tp90x_alarm2_high_display).publish_state("--");
+          }
+        }
+      }
+      // 0x41 = firmware response, DATA: [major/minor packed][patch][build]
+      if (cmd == 0x41 && len == 0x03) {
+        id(tp90x_fw_payload).assign(x.begin() + 2, x.begin() + 5);
+        char out[20];
+        int major = (x[2] >> 4) & 0x0F;
+        int minor = x[2] & 0x0F;
+        int patch = x[3];
+        int build = x[4];
+        snprintf(out, sizeof(out), "%d.%d.%02X.%02X", major, minor, patch, build);
+        id(tp90x_fw).publish_state(std::string(out));
+      }
+      // 0x26 = status response, DATA: [units][beeper][battery][unknown][unknown]
+      if (cmd == 0x26 && len >= 0x03) {
+        uint8_t units = x[2];
+        uint8_t beeper = x[3];
+        uint8_t battery = x[4];
+        id(tp90x_units_raw) = units;
+        id(tp90x_beeper_on) = (beeper == 0x0C);
+        if (units == 0x0C) {
+          id(tp90x_display_units).publish_state("C");
+          id(tp90x_display_units_control).publish_state("C");
+        } else if (units == 0x0F) {
+          id(tp90x_display_units).publish_state("F");
+          id(tp90x_display_units_control).publish_state("F");
+        } else {
+          id(tp90x_display_units).publish_state("unknown");
+        }
+        id(tp90x_battery).publish_state(battery);
+        id(tp90x_sound_enabled).publish_state(id(tp90x_beeper_on));
+      }
+      return (float) cmd;
+
+  - platform: template
+    name: "Probe 1 Temperature"
+    id: tp90x_probe1_temp
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      auto &v = id(tp90x_last_payload);
+      if (v.size() < 5) return {}; // needs battery,units,alarms + 2 bytes
+      // DATA layout (cmd 0x30): [battery][units][alarms][T1_hi][T1_lo]...
+      uint16_t b0 = v[3];
+      uint16_t b1 = v[4];
+      if (b0 == 0xFF && b1 == 0xFF) return {}; // probe absent
+      bool neg = (b0 & 0x80) != 0;
+      b0 &= 0x7F;
+      int hundreds = ((b0 >> 4) & 0x0F) * 100;
+      int tens = (b0 & 0x0F) * 10;
+      int ones = ((b1 >> 4) & 0x0F);
+      int tenths = (b1 & 0x0F);
+      float value = hundreds + tens + ones + tenths / 10.0f;
+      if (neg) value = -value;
+      return value;
+
+  - platform: template
+    name: "Probe 2 Temperature"
+    id: tp90x_probe2_temp
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: 10s
+    lambda: |-
+      if (id(tp90x_probe_count) < 2) return {};
+      auto &v = id(tp90x_last_payload);
+      if (v.size() < 7) return {}; // [bat][units][alarms][t1_hi][t1_lo][t2_hi][t2_lo]
+      uint16_t b0 = v[5];
+      uint16_t b1 = v[6];
+      if (b0 == 0xFF && b1 == 0xFF) return {};
+      bool neg = (b0 & 0x80) != 0;
+      b0 &= 0x7F;
+      int hundreds = ((b0 >> 4) & 0x0F) * 100;
+      int tens = (b0 & 0x0F) * 10;
+      int ones = ((b1 >> 4) & 0x0F);
+      int tenths = (b1 & 0x0F);
+      float value = hundreds + tens + ones + tenths / 10.0f;
+      if (neg) value = -value;
+      return value;
+
+  - platform: template
+    name: "Battery %"
+    id: tp90x_battery
+    device_class: battery
+    state_class: measurement
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    update_interval: 10s
+    lambda: |-
+      if (id(tp90x_last_payload).size() < 1) return {};
+      auto &v = id(tp90x_last_payload);
+      if (v.size() < 3) return {};
+      return (int) v[0];
+
+  - platform: template
+    name: "Alarm 1 Low"
+    id: tp90x_alarm1_low
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: |-
+      auto decode = [](int raw) -> float {
+        if (raw < 0) return NAN;
+        uint8_t b0 = (raw >> 8) & 0xFF;
+        uint8_t b1 = raw & 0xFF;
+        if (b0 == 0xFF && b1 == 0xFF) return NAN;
+        bool neg = (b0 & 0x80) != 0;
+        b0 &= 0x7F;
+        int hundreds = ((b0 >> 4) & 0x0F) * 100;
+        int tens = (b0 & 0x0F) * 10;
+        int ones = ((b1 >> 4) & 0x0F);
+        int tenths = (b1 & 0x0F);
+        float v = hundreds + tens + ones + tenths / 10.0f;
+        return neg ? -v : v;
+      };
+      int mode = id(tp90x_alarm1_mode_raw);
+      if (mode == 0x00) return {};
+      if (mode == 0x0A) return decode(id(tp90x_alarm1_v1_raw)); // target: low=target
+      if (mode == 0x82) return decode(id(tp90x_alarm1_v2_raw)); // range: low=val2
+      return {};
+
+  - platform: template
+    name: "Alarm 1 High Value"
+    id: tp90x_alarm1_high
+    internal: true
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: |-
+      auto decode = [](int raw) -> float {
+        if (raw < 0) return NAN;
+        uint8_t b0 = (raw >> 8) & 0xFF;
+        uint8_t b1 = raw & 0xFF;
+        if (b0 == 0xFF && b1 == 0xFF) return NAN;
+        bool neg = (b0 & 0x80) != 0;
+        b0 &= 0x7F;
+        int hundreds = ((b0 >> 4) & 0x0F) * 100;
+        int tens = (b0 & 0x0F) * 10;
+        int ones = ((b1 >> 4) & 0x0F);
+        int tenths = (b1 & 0x0F);
+        float v = hundreds + tens + ones + tenths / 10.0f;
+        return neg ? -v : v;
+      };
+      int mode = id(tp90x_alarm1_mode_raw);
+      if (mode == 0x00) return {};
+      if (mode == 0x0A) return {}; // target: high is unset
+      if (mode == 0x82) return decode(id(tp90x_alarm1_v1_raw)); // range: high=val1
+      return {};
+
+  - platform: template
+    name: "Alarm 2 Low"
+    id: tp90x_alarm2_low
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: |-
+      if (id(tp90x_probe_count) < 2) return {};
+      auto decode = [](int raw) -> float {
+        if (raw < 0) return NAN;
+        uint8_t b0 = (raw >> 8) & 0xFF;
+        uint8_t b1 = raw & 0xFF;
+        if (b0 == 0xFF && b1 == 0xFF) return NAN;
+        bool neg = (b0 & 0x80) != 0;
+        b0 &= 0x7F;
+        int hundreds = ((b0 >> 4) & 0x0F) * 100;
+        int tens = (b0 & 0x0F) * 10;
+        int ones = ((b1 >> 4) & 0x0F);
+        int tenths = (b1 & 0x0F);
+        float v = hundreds + tens + ones + tenths / 10.0f;
+        return neg ? -v : v;
+      };
+      int mode = id(tp90x_alarm2_mode_raw);
+      if (mode == 0x00) return {};
+      if (mode == 0x0A) return decode(id(tp90x_alarm2_v1_raw));
+      if (mode == 0x82) return decode(id(tp90x_alarm2_v2_raw));
+      return {};
+
+  - platform: template
+    name: "Alarm 2 High Value"
+    id: tp90x_alarm2_high
+    internal: true
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
+    update_interval: never
+    lambda: |-
+      if (id(tp90x_probe_count) < 2) return {};
+      auto decode = [](int raw) -> float {
+        if (raw < 0) return NAN;
+        uint8_t b0 = (raw >> 8) & 0xFF;
+        uint8_t b1 = raw & 0xFF;
+        if (b0 == 0xFF && b1 == 0xFF) return NAN;
+        bool neg = (b0 & 0x80) != 0;
+        b0 &= 0x7F;
+        int hundreds = ((b0 >> 4) & 0x0F) * 100;
+        int tens = (b0 & 0x0F) * 10;
+        int ones = ((b1 >> 4) & 0x0F);
+        int tenths = (b1 & 0x0F);
+        float v = hundreds + tens + ones + tenths / 10.0f;
+        return neg ? -v : v;
+      };
+      int mode = id(tp90x_alarm2_mode_raw);
+      if (mode == 0x00) return {};
+      if (mode == 0x0A) return {}; // target: high is unset
+      if (mode == 0x82) return decode(id(tp90x_alarm2_v1_raw));
+      return {};
+
+# Repeat for TP90x Temp 2..6 mapping offsets
+# For brevity, create additional sensors that use same parsing logic with offset adjustments
+
+# Alarms: deviceAlarms is a bitmask in notify payload DATA[2].
+# Bits: 0x01 = Alarm 1, 0x02 = Alarm 2, ... up to 6 probes supported by hardware.
+# TP902/TP904 have 2 probes; TP901 has 1 probe. If you have TP901, change probe_count to 1.
+
+globals:
+  - id: tp90x_last_payload
+    type: std::vector<uint8_t>
+    restore_value: no
+  - id: tp90x_fw_payload
+    type: std::vector<uint8_t>
+    restore_value: no
+  - id: tp90x_probe_count
+    type: int
+    restore_value: no
+    initial_value: '2'  # set to 1 for TP901 devices
+  - id: tp90x_units_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: tp90x_beeper_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: tp90x_alarm1_mode_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: tp90x_alarm1_v1_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: tp90x_alarm1_v2_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: tp90x_alarm2_mode_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: tp90x_alarm2_v1_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+  - id: tp90x_alarm2_v2_raw
+    type: int
+    restore_value: no
+    initial_value: '-1'
+
+binary_sensor:
+  - platform: template
+    name: "Probe 1 Alarming"
+    id: tp90x_probe1_is_alarming
+    lambda: |-
+      auto &v = id(tp90x_last_payload);
+      if (v.size() < 3) return false;
+      return (v[2] & 0x01) != 0;
+    filters:
+      - delayed_on: 500ms
+    internal: false
+
+  - platform: template
+    name: "Probe 2 Alarming"
+    id: tp90x_probe2_is_alarming
+    lambda: |-
+      // Only report alarm 2 if probe_count >= 2
+      if (id(tp90x_probe_count) < 2) return false;
+      auto &v = id(tp90x_last_payload);
+      if (v.size() < 3) return false;
+      return (v[2] & 0x02) != 0;
+    filters:
+      - delayed_on: 500ms
+    internal: false
+
+# Controls
+select:
+  - platform: template
+    name: "Display Units Control"
+    id: tp90x_display_units_control
+    optimistic: true
+    options: ["C", "F"]
+    set_action:
+      - ble_client.ble_write:
+          id: tp90x_client
+          service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+          characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+          value: !lambda |-
+            uint8_t u = (x == "F") ? 0x0F : 0x0C;
+            return std::vector<uint8_t>{0x20, 0x01, u, (uint8_t) ((0x20 + 0x01 + u) & 0xFF)};
+      - lambda: |-
+          id(tp90x_units_raw) = (x == "F") ? 0x0F : 0x0C;
+          id(tp90x_display_units).publish_state(x == "F" ? "F" : "C");
+          id(tp90x_display_units_control).publish_state(x == "F" ? "F" : "C");
+
+switch:
+  - platform: template
+    name: "Audible Alarm Enabled"
+    id: tp90x_sound_enabled
+    lambda: |-
+      return id(tp90x_beeper_on);
+    turn_on_action:
+      - ble_client.ble_write:
+          id: tp90x_client
+          service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+          characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+          value: [0x21, 0x01, 0x0C, 0x2E]
+      - lambda: |-
+          id(tp90x_beeper_on) = true;
+          id(tp90x_sound_enabled).publish_state(true);
+    turn_off_action:
+      - ble_client.ble_write:
+          id: tp90x_client
+          service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+          characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+          value: [0x21, 0x01, 0x0F, 0x31]
+      - lambda: |-
+          id(tp90x_beeper_on) = false;
+          id(tp90x_sound_enabled).publish_state(false);
+
+  - platform: template
+    name: "Alarm 1 Enabled"
+    id: tp90x_alarm1_enabled
+    lambda: |-
+      return id(tp90x_alarm1_mode_raw) == 0x0A || id(tp90x_alarm1_mode_raw) == 0x82;
+    turn_on_action:
+      - if:
+          condition:
+            lambda: 'return id(tp90x_alarm1_low_setpoint).state > 0;'
+          then:
+            - ble_client.ble_write:
+                id: tp90x_client
+                service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                value: !lambda |-
+                  auto encode = [](float value) -> uint16_t {
+                    bool neg = value < 0.0f;
+                    float abs_v = neg ? -value : value;
+                    int tenths_total = (int) roundf(abs_v * 10.0f);
+                    int ones_total = tenths_total / 10;
+                    int tenths = tenths_total % 10;
+                    int ones = ones_total % 10;
+                    int tens = (ones_total / 10) % 10;
+                    int hundreds = (ones_total / 100) % 10;
+                    uint16_t b0 = (uint16_t) ((hundreds << 4) | tens);
+                    uint16_t b1 = (uint16_t) ((ones << 4) | tenths);
+                    if (neg) b0 |= 0x80;
+                    return (uint16_t) ((b0 << 8) | b1);
+                  };
+                  float low = id(tp90x_alarm1_low_setpoint).state;
+                  float high = id(tp90x_alarm1_high_setpoint).state;
+                  uint8_t mode = (high > 0 && high > low) ? 0x82 : 0x0A;
+                  uint16_t v1 = encode((mode == 0x82) ? high : low);
+                  uint16_t v2 = (mode == 0x82) ? encode(low) : 0x0000;
+                  id(tp90x_alarm1_mode_raw) = mode;
+                  id(tp90x_alarm1_enabled).publish_state(true);
+                  id(tp90x_alarm1_mode_state).publish_state(mode == 0x82 ? "Range" : "Target");
+                  std::vector<uint8_t> frame{0x23, 0x06, 0x01, mode, (uint8_t) (v1 >> 8), (uint8_t) v1, (uint8_t) (v2 >> 8), (uint8_t) v2};
+                  uint8_t sum = 0;
+                  for (auto b : frame) sum += b;
+                  frame.push_back(sum & 0xFF);
+                  return frame;
+            - delay: 250ms
+            - ble_client.ble_write:
+                id: tp90x_client
+                service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                value: [0x24, 0x01, 0x01, 0x26]
+          else:
+            - logger.log:
+                tag: tp90x
+                level: WARN
+                format: "Alarm 1 enable ignored: set Low first"
+            - switch.turn_off: tp90x_alarm1_enabled
+    turn_off_action:
+      - ble_client.ble_write:
+          id: tp90x_client
+          service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+          characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+          value: [0x23, 0x06, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x26]
+      - lambda: |-
+          id(tp90x_alarm1_mode_raw) = 0x00;
+          id(tp90x_alarm1_enabled).publish_state(false);
+          id(tp90x_alarm1_mode_state).publish_state("Off");
+      - delay: 250ms
+      - ble_client.ble_write:
+          id: tp90x_client
+          service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+          characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+          value: [0x24, 0x01, 0x01, 0x26]
+
+  - platform: template
+    name: "Alarm 2 Enabled"
+    id: tp90x_alarm2_enabled
+    lambda: |-
+      if (id(tp90x_probe_count) < 2) return false;
+      return id(tp90x_alarm2_mode_raw) == 0x0A || id(tp90x_alarm2_mode_raw) == 0x82;
+    turn_on_action:
+      - if:
+          condition:
+            lambda: 'return id(tp90x_probe_count) >= 2;'
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(tp90x_alarm2_low_setpoint).state > 0;'
+                then:
+                  - ble_client.ble_write:
+                      id: tp90x_client
+                      service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                      characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                      value: !lambda |-
+                        auto encode = [](float value) -> uint16_t {
+                          bool neg = value < 0.0f;
+                          float abs_v = neg ? -value : value;
+                          int tenths_total = (int) roundf(abs_v * 10.0f);
+                          int ones_total = tenths_total / 10;
+                          int tenths = tenths_total % 10;
+                          int ones = ones_total % 10;
+                          int tens = (ones_total / 10) % 10;
+                          int hundreds = (ones_total / 100) % 10;
+                          uint16_t b0 = (uint16_t) ((hundreds << 4) | tens);
+                          uint16_t b1 = (uint16_t) ((ones << 4) | tenths);
+                          if (neg) b0 |= 0x80;
+                          return (uint16_t) ((b0 << 8) | b1);
+                        };
+                        float low = id(tp90x_alarm2_low_setpoint).state;
+                        float high = id(tp90x_alarm2_high_setpoint).state;
+                        uint8_t mode = (high > 0 && high > low) ? 0x82 : 0x0A;
+                        uint16_t v1 = encode((mode == 0x82) ? high : low);
+                        uint16_t v2 = (mode == 0x82) ? encode(low) : 0x0000;
+                        id(tp90x_alarm2_mode_raw) = mode;
+                        id(tp90x_alarm2_enabled).publish_state(true);
+                        id(tp90x_alarm2_mode_state).publish_state(mode == 0x82 ? "Range" : "Target");
+                        std::vector<uint8_t> frame{0x23, 0x06, 0x02, mode, (uint8_t) (v1 >> 8), (uint8_t) v1, (uint8_t) (v2 >> 8), (uint8_t) v2};
+                        uint8_t sum = 0;
+                        for (auto b : frame) sum += b;
+                        frame.push_back(sum & 0xFF);
+                        return frame;
+                  - delay: 250ms
+                  - ble_client.ble_write:
+                      id: tp90x_client
+                      service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                      characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                      value: [0x24, 0x01, 0x02, 0x27]
+                else:
+                  - logger.log:
+                      tag: tp90x
+                      level: WARN
+                      format: "Alarm 2 enable ignored: set Low first"
+                  - switch.turn_off: tp90x_alarm2_enabled
+    turn_off_action:
+      - if:
+          condition:
+            lambda: 'return id(tp90x_probe_count) >= 2;'
+          then:
+            - ble_client.ble_write:
+                id: tp90x_client
+                service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                value: [0x23, 0x06, 0x02, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x27]
+            - lambda: |-
+                id(tp90x_alarm2_mode_raw) = 0x00;
+                id(tp90x_alarm2_enabled).publish_state(false);
+                id(tp90x_alarm2_mode_state).publish_state("Off");
+            - delay: 250ms
+            - ble_client.ble_write:
+                id: tp90x_client
+                service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                value: [0x24, 0x01, 0x02, 0x27]
+
+number:
+  - platform: template
+    name: "Alarm 1 1 Low Setpoint"
+    id: tp90x_alarm1_low_setpoint
+    optimistic: true
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "°C"
+    set_action:
+      - if:
+          condition:
+            switch.is_on: tp90x_alarm1_enabled
+          then:
+            - switch.turn_on: tp90x_alarm1_enabled
+
+  - platform: template
+    name: "Alarm 1 2 High Setpoint"
+    id: tp90x_alarm1_high_setpoint
+    optimistic: true
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "°C"
+    set_action:
+      - if:
+          condition:
+            switch.is_on: tp90x_alarm1_enabled
+          then:
+            - switch.turn_on: tp90x_alarm1_enabled
+
+  - platform: template
+    name: "Alarm 2 1 Low Setpoint"
+    id: tp90x_alarm2_low_setpoint
+    optimistic: true
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "°C"
+    set_action:
+      - if:
+          condition:
+            switch.is_on: tp90x_alarm2_enabled
+          then:
+            - switch.turn_on: tp90x_alarm2_enabled
+
+  - platform: template
+    name: "Alarm 2 2 High Setpoint"
+    id: tp90x_alarm2_high_setpoint
+    optimistic: true
+    min_value: 0
+    max_value: 300
+    step: 1
+    unit_of_measurement: "°C"
+    set_action:
+      - if:
+          condition:
+            switch.is_on: tp90x_alarm2_enabled
+          then:
+            - switch.turn_on: tp90x_alarm2_enabled
+
+button:
+  - platform: template
+    name: "Backlight On"
+    on_press:
+      then:
+        - ble_client.ble_write:
+            id: tp90x_client
+            service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+            characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+            value: [0x02, 0x00, 0x02]
+
+  - platform: template
+    name: "Snooze Alarm"
+    on_press:
+      then:
+        - if:
+            condition:
+              lambda: |-
+                return id(tp90x_probe1_is_alarming).state ||
+                       id(tp90x_probe2_is_alarming).state;
+            then:
+              - ble_client.ble_write:
+                  id: tp90x_client
+                  service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                  characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                  value: [0x27, 0x00, 0x27]
+            else:
+              - logger.log:
+                  tag: tp90x
+                  level: DEBUG
+                  format: "Snooze ignored: no active alarm"
+
+  - platform: template
+    name: "Read Alarm 1"
+    internal: true
+    on_press:
+      then:
+        - ble_client.ble_write:
+            id: tp90x_client
+            service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+            characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+            value: [0x24, 0x01, 0x01, 0x26]
+  - platform: template
+    name: "Read Alarm 2"
+    internal: true
+    on_press:
+      then:
+        - if:
+            condition:
+              lambda: 'return id(tp90x_probe_count) >= 2;'
+            then:
+              - ble_client.ble_write:
+                  id: tp90x_client
+                  service_uuid: "1086fff0-3343-4817-8bb2-b32206336ce8"
+                  characteristic_uuid: "1086fff1-3343-4817-8bb2-b32206336ce8"
+                  value: [0x24, 0x01, 0x02, 0x27]
+
+# Alarm Range controls (low/high) for channels
+text_sensor:
+  - platform: template
+    name: "Display Units"
+    id: tp90x_display_units
+    update_interval: never
+    lambda: |-
+      auto &v = id(tp90x_last_payload);
+      if (v.size() < 2) return std::string("unknown");
+      if (v[1] == 0x0C) return std::string("℃");
+      if (v[1] == 0x0F) return std::string("℉");
+      return std::string("unknown");
+
+  - platform: template
+    name: "Firmware Version"
+    id: tp90x_fw
+    update_interval: never
+    lambda: |-
+      auto &v = id(tp90x_fw_payload);
+      if (v.size() < 3) return std::string("unknown");
+      char out[20];
+      int major = (v[0] >> 4) & 0x0F;
+      int minor = v[0] & 0x0F;
+      int patch = v[1];
+      int build = v[2];
+      snprintf(out, sizeof(out), "%d.%d.%02X.%02X", major, minor, patch, build);
+      return std::string(out);
+
+  - platform: template
+    name: "Alarm 1 Mode State"
+    id: tp90x_alarm1_mode_state
+    update_interval: never
+    lambda: |-
+      int mode = id(tp90x_alarm1_mode_raw);
+      if (mode == 0x00) return std::string("Off");
+      if (mode == 0x0A) return std::string("Target");
+      if (mode == 0x82) return std::string("Range");
+      return std::string("Unknown");
+
+  - platform: template
+    name: "Alarm 1 High"
+    id: tp90x_alarm1_high_display
+    update_interval: never
+    lambda: |-
+      int mode = id(tp90x_alarm1_mode_raw);
+      if (mode == 0x00 || mode == 0x0A) return std::string("--");
+      if (mode != 0x82) return std::string("--");
+      int raw = id(tp90x_alarm1_v1_raw);
+      uint8_t b0 = (raw >> 8) & 0xFF;
+      uint8_t b1 = raw & 0xFF;
+      if (b0 == 0xFF && b1 == 0xFF) return std::string("--");
+      bool neg = (b0 & 0x80) != 0;
+      b0 &= 0x7F;
+      int hundreds = ((b0 >> 4) & 0x0F) * 100;
+      int tens = (b0 & 0x0F) * 10;
+      int ones = ((b1 >> 4) & 0x0F);
+      int tenths = (b1 & 0x0F);
+      float v = hundreds + tens + ones + tenths / 10.0f;
+      if (neg) v = -v;
+      char out[16];
+      snprintf(out, sizeof(out), "%.1f", v);
+      return std::string(out);
+
+  - platform: template
+    name: "Alarm 2 Mode State"
+    id: tp90x_alarm2_mode_state
+    update_interval: never
+    lambda: |-
+      if (id(tp90x_probe_count) < 2) return std::string("Unavailable");
+      int mode = id(tp90x_alarm2_mode_raw);
+      if (mode == 0x00) return std::string("Off");
+      if (mode == 0x0A) return std::string("Target");
+      if (mode == 0x82) return std::string("Range");
+      return std::string("Unknown");
+
+  - platform: template
+    name: "Alarm 2 High"
+    id: tp90x_alarm2_high_display
+    update_interval: never
+    lambda: |-
+      if (id(tp90x_probe_count) < 2) return std::string("--");
+      int mode = id(tp90x_alarm2_mode_raw);
+      if (mode == 0x00 || mode == 0x0A) return std::string("--");
+      if (mode != 0x82) return std::string("--");
+      int raw = id(tp90x_alarm2_v1_raw);
+      uint8_t b0 = (raw >> 8) & 0xFF;
+      uint8_t b1 = raw & 0xFF;
+      if (b0 == 0xFF && b1 == 0xFF) return std::string("--");
+      bool neg = (b0 & 0x80) != 0;
+      b0 &= 0x7F;
+      int hundreds = ((b0 >> 4) & 0x0F) * 100;
+      int tens = (b0 & 0x0F) * 10;
+      int ones = ((b1 >> 4) & 0x0F);
+      int tenths = (b1 & 0x0F);
+      float v = hundreds + tens + ones + tenths / 10.0f;
+      if (neg) v = -v;
+      char out[16];
+      snprintf(out, sizeof(out), "%.1f", v);
+      return std::string(out);
+
+# Global byte array helpers (store last notify payload for parsing)
+
+# End of config
