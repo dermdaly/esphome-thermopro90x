@@ -123,8 +123,13 @@ Current implementation details:
 If your device uses a different advertisement name, update the filter in:
 - [`esphome/esp32home_tp90x.yaml`](./esphome/esp32home_tp90x.yaml) (`esp32_ble_tracker.on_ble_advertise`).
 
+## 3d Model
+![image of case from fusion](./3dmodel/ESP32-S3-Devkit%20Enclosure.jpg)
+When developing, a [ESP32 S3 N16R8 DevKitC-1 Module](https://www.amazon.ie/dp/B0FKFXC6F8?ref=ppx_yo2ov_dt_b_fed_asin_title) (Amazon link, no affiliate) was used.  This model comes with an external antenna. 
+The [3dmodel](./3dmodel) directory contains the STL files for an enclosure designed for this dev kit. It provides space for the antenna and includes a press-fit lid with an antenna opening.
+
 ## Acknowledgements
-This work was build from information garnered elsewhere:
+This work was built from information garnered elsewhere:
 
 [Petr Kracik](https://github.com/petrkr)  produced a full reverse engineering of the protocol, and produced a [Full python implementation](https://github.com/petrkr/thermopro-tp902)
 [BergCyrill](https://community.home-assistant.io/u/BergCyrill/summary) posted a minimal tp904 implementation to the [Home Assistant Forums](https://community.home-assistant.io/t/thermopro-meat-thermometer-tp904-gateway/979618)
