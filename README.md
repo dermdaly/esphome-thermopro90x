@@ -33,11 +33,7 @@ This supports all of the functionality of the actual device:
 - Target means the device will alarm when the probe reaches the target
 - Range means the device will alarm when the probe temperature falls outside of the temperature.
 
-If using the exposed controls directly, it can act a little undefined if you are changing one or other of the alarm values.  The easiest way I've found to set a range is:
-1. Toggle alarm off
-2. Set low value
-3. Set high value
-4. Toggle alarm on.
+Low and High can be changed while an alarm is on; the new values are sent to the device straight away. Turning an alarm off keeps its values, so it can be turned on again without setting them again. They are cleared when the device disconnects.
 
 ## Exposed Sensors
 

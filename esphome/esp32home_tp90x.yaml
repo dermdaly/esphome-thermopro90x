@@ -29,24 +29,20 @@ esp32_ble_tracker:
     then:
       - lambda: |-
           if (x.get_name() != "TP904") return;
+          // Only pick a device here. auto_connect opens the connection.
+          if (id(tp90x_client).state() != esphome::esp32_ble_tracker::ClientState::IDLE) return;
           uint64_t addr = x.address_uint64();
           if (id(tp90x_client).get_address() != addr) {
             id(tp90x_client).set_address(addr);
-            id(tp90x_client).set_remote_addr_type(x.get_address_type());
             ESP_LOGI("tp90x", "Discovered TP904 at %s (addr_type=%u)", x.address_str().c_str(),
                      (unsigned) x.get_address_type());
-          }
-          auto st = id(tp90x_client).state();
-          if (st == esphome::esp32_ble_tracker::ClientState::IDLE) {
-            ESP_LOGI("tp90x", "Attempting BLE connect to TP904");
-            id(tp90x_client).connect();
           }
 
 ble_client:
   # Required by ESPHome schema, but replaced dynamically when TP904 is seen in advertisements.
   - mac_address: "00:00:00:00:00:00"
     id: tp90x_client
-    auto_connect: false
+    auto_connect: true
     on_connect:
       then:
         - delay: 1s
@@ -202,6 +198,12 @@ sensor:
         int mode = x[3];
         int v1 = ((int) x[4] << 8) | (int) x[5];
         int v2 = ((int) x[6] << 8) | (int) x[7];
+        // The ThermoPro app can store other mode codes than 0x0A (target) and 0x82 (range).
+        // Assumption: bit 7 marks a range alarm, any other non-zero code is a target alarm.
+        if (mode != 0x00 && mode != 0x0A && mode != 0x82) {
+          ESP_LOGD("tp90x", "alarm %d: mode 0x%02X, values %04X %04X", ch, mode, v1, v2);
+          mode = (mode & 0x80) ? 0x82 : 0x0A;
+        }
         auto decode = [](int raw) -> float {
           uint8_t b0 = (raw >> 8) & 0xFF;
           uint8_t b1 = raw & 0xFF;
@@ -224,8 +226,6 @@ sensor:
             id(tp90x_alarm1_low).publish_state(NAN);
             id(tp90x_alarm1_high).publish_state(NAN);
             id(tp90x_alarm1_high_display).publish_state("--");
-            id(tp90x_alarm1_low_setpoint).publish_state(0);
-            id(tp90x_alarm1_high_setpoint).publish_state(0);
           } else if (mode == 0x0A) {
             float low = decode(v1);
             id(tp90x_alarm1_mode_state).publish_state("Target");
@@ -258,8 +258,6 @@ sensor:
             id(tp90x_alarm2_low).publish_state(NAN);
             id(tp90x_alarm2_high).publish_state(NAN);
             id(tp90x_alarm2_high_display).publish_state("--");
-            id(tp90x_alarm2_low_setpoint).publish_state(0);
-            id(tp90x_alarm2_high_setpoint).publish_state(0);
           } else if (mode == 0x0A) {
             float low = decode(v1);
             id(tp90x_alarm2_mode_state).publish_state("Target");
@@ -775,6 +773,8 @@ number:
     step: 1
     unit_of_measurement: "°C"
     set_action:
+      # Publish first: set_action runs before the new state is stored
+      - lambda: 'id(tp90x_alarm1_low_setpoint).publish_state(x);'
       - if:
           condition:
             switch.is_on: tp90x_alarm1_enabled
@@ -790,6 +790,8 @@ number:
     step: 1
     unit_of_measurement: "°C"
     set_action:
+      # Publish first: set_action runs before the new state is stored
+      - lambda: 'id(tp90x_alarm1_high_setpoint).publish_state(x);'
       - if:
           condition:
             switch.is_on: tp90x_alarm1_enabled
@@ -805,6 +807,8 @@ number:
     step: 1
     unit_of_measurement: "°C"
     set_action:
+      # Publish first: set_action runs before the new state is stored
+      - lambda: 'id(tp90x_alarm2_low_setpoint).publish_state(x);'
       - if:
           condition:
             switch.is_on: tp90x_alarm2_enabled
@@ -820,6 +824,8 @@ number:
     step: 1
     unit_of_measurement: "°C"
     set_action:
+      # Publish first: set_action runs before the new state is stored
+      - lambda: 'id(tp90x_alarm2_high_setpoint).publish_state(x);'
       - if:
           condition:
             switch.is_on: tp90x_alarm2_enabled
